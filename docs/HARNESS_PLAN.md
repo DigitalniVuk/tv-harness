@@ -174,6 +174,12 @@ code to do it. Upstream candidates (in priority order):
       HLS-resilient auto-resume, multi-target in-flight poster fan-out
       (`ISS-008`), and Native Subtitles (`SubtitleEngine` + `CC` picker +
       1080p native caption overlay + HTML5 `textTracks` fallback)
+- [x] Resilience & failover hardening: multi-origin catalog failover
+      (`CATALOG_ORIGINS`) + healthy-origin persistence + stale-while-error
+      disk cache, fast ~1.2s embed error failover + adaptive server health
+      cooldowns + actionable TV recovery overlay, `DetailActivity` episode
+      retry fallback, language-aware multi-provider subtitle merging, and
+      poster CDN fallback (`POSTER_FALLBACK_TEMPLATE`)
 - [x] Field-notes playbook in `AGENT_GUIDE.md` (RSC traps, direct-embed
       pattern, watchdog, sound, geo-gate checklist, fork discipline)
 - [ ] Remaining Phase 4 tasks (RSC flight-data JSON mode, generic HTML
