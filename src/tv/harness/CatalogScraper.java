@@ -1,11 +1,15 @@
 package tv.harness;
 
 import android.text.Html;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -16,16 +20,23 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
 /**
  * Fetches catalogue data without running website scripts. Supports both
- * server-rendered HTML blocks and JSON API endpoints, driven entirely by
- * {@link SiteConfig}.
+ * server-rendered HTML blocks and JSON API endpoints with multi-origin
+ * failover, transient retries, and stale-while-error disk caching — driven
+ * entirely by {@link SiteConfig}.
  */
 final class CatalogScraper {
+    private static final String TAG = "TvHarness";
+    private static final Charset UTF8 = Charset.forName("UTF-8");
+    private static final AtomicBoolean servedFromCache = new AtomicBoolean(false);
+    private static volatile int activeOriginIdx = -1;
+
     static final class TvEpisode {
         final int season;
         final int episode;
@@ -73,6 +84,14 @@ final class CatalogScraper {
         return "json_api".equalsIgnoreCase(SiteConfig.CATALOG_MODE);
     }
 
+    static void resetCacheNotice() {
+        servedFromCache.set(false);
+    }
+
+    static boolean wasServedFromCache() {
+        return servedFromCache.get();
+    }
+
     private CatalogScraper() {}
 
     /** Fetches and parses one listing page (SiteConfig tab or category path). */
@@ -83,10 +102,10 @@ final class CatalogScraper {
     /** Fetches and parses one listing page with an optional default media type ("movie"/"tv"). */
     static List<CatalogItem> fetchItems(String path, String defaultMediaType) throws Exception {
         if (isJsonMode()) {
-            String body = fetchText(path, false, "application/json,text/plain,*/*");
+            String body = fetchResilient(path, false, true, "application/json,text/plain,*/*");
             return parseJsonItems(body, defaultMediaType);
         }
-        String html = fetchText(path, true, "text/html,application/xhtml+xml");
+        String html = fetchResilient(path, true, false, "text/html,application/xhtml+xml");
         LinkedHashMap<String, CatalogItem> deduped = new LinkedHashMap<>();
         for (String block : itemBlocks(html)) {
             CatalogItem item = parseHtmlItem(block);
@@ -105,7 +124,7 @@ final class CatalogScraper {
         }
         String encoded = URLEncoder.encode(query.trim(), "UTF-8");
         String path = SiteConfig.SEARCH_API_PATH_TEMPLATE.replace("{query}", encoded);
-        String body = fetchText(path, false, "application/json,text/plain,*/*");
+        String body = fetchResilient(path, false, true, "application/json,text/plain,*/*");
         return parseJsonItems(body, "");
     }
 
@@ -115,7 +134,7 @@ final class CatalogScraper {
                 && !SiteConfig.JSON_GENRE_LIST_PATH.isEmpty()) {
             return fetchJsonCategories();
         }
-        String html = fetchText(SiteConfig.CATEGORY_DISCOVERY_PATH, true, "text/html,application/xhtml+xml");
+        String html = fetchResilient(SiteConfig.CATEGORY_DISCOVERY_PATH, true, false, "text/html,application/xhtml+xml");
         LinkedHashMap<String, CatalogCategory> categories = new LinkedHashMap<>();
         Matcher links = WATCH_ANCHOR.matcher(html);
         while (links.find()) {
@@ -143,7 +162,7 @@ final class CatalogScraper {
             return out;
         }
         String path = SiteConfig.TV_DETAIL_PATH_TEMPLATE.replace("{id}", mediaId);
-        String body = fetchText(path, false, "application/json,text/plain,*/*");
+        String body = fetchResilient(path, false, true, "application/json,text/plain,*/*");
         JSONObject root = new JSONObject(body);
         JSONArray seasons = root.optJSONArray("seasons");
         if (seasons != null) {
@@ -172,7 +191,7 @@ final class CatalogScraper {
         String path = SiteConfig.TV_SEASON_PATH_TEMPLATE
                 .replace("{id}", mediaId)
                 .replace("{season}", String.valueOf(season));
-        String body = fetchText(path, false, "application/json,text/plain,*/*");
+        String body = fetchResilient(path, false, true, "application/json,text/plain,*/*");
         JSONObject root = new JSONObject(body);
         JSONArray eps = root.optJSONArray("episodes");
         if (eps == null) return out;
@@ -189,7 +208,7 @@ final class CatalogScraper {
     }
 
     private static List<CatalogCategory> fetchJsonCategories() throws Exception {
-        String body = fetchText(SiteConfig.JSON_GENRE_LIST_PATH, false, "application/json,text/plain,*/*");
+        String body = fetchResilient(SiteConfig.JSON_GENRE_LIST_PATH, false, true, "application/json,text/plain,*/*");
         JSONObject root = new JSONObject(body);
         JSONArray arr = root.optJSONArray(SiteConfig.JSON_GENRE_ARRAY_KEY);
         List<CatalogCategory> out = new ArrayList<>();
@@ -294,57 +313,152 @@ final class CatalogScraper {
         return absolute(raw);
     }
 
-    private static String fetchText(String path, boolean cacheBust, String accept) throws Exception {
+    private static SiteConfig.CatalogOrigin[] configuredOrigins() {
+        if (SiteConfig.CATALOG_ORIGINS != null && SiteConfig.CATALOG_ORIGINS.length > 0) {
+            return SiteConfig.CATALOG_ORIGINS;
+        }
+        return new SiteConfig.CatalogOrigin[]{
+                new SiteConfig.CatalogOrigin(SiteConfig.BASE_URL, SiteConfig.BASE_URL + "/")
+        };
+    }
+
+    private static int currentStartOrigin(int count) {
+        if (count <= 1) return 0;
+        if (activeOriginIdx < 0) {
+            activeOriginIdx = WatchHistoryStore.getLastHealthyOriginIdx();
+        }
+        return (activeOriginIdx >= 0 && activeOriginIdx < count) ? activeOriginIdx : 0;
+    }
+
+    /**
+     * Resilient multi-origin fetch with transient retry, JSON sanity validation,
+     * adaptive origin memory, and stale-while-error disk cache fallback.
+     */
+    private static String fetchResilient(String path, boolean cacheBust, boolean expectJson, String accept)
+            throws Exception {
+        if (path != null && path.startsWith("http")) {
+            return fetchWithRetry(path, SiteConfig.BASE_URL + "/", cacheBust, expectJson, accept);
+        }
+
+        SiteConfig.CatalogOrigin[] origins = configuredOrigins();
+        int startIdx = currentStartOrigin(origins.length);
+        Exception lastError = null;
+
+        for (int offset = 0; offset < origins.length; offset++) {
+            int idx = (startIdx + offset) % origins.length;
+            SiteConfig.CatalogOrigin origin = origins[idx];
+            String fullUrl = joinUrl(origin.baseUrl, path);
+            try {
+                String body = fetchWithRetry(fullUrl, origin.referer, cacheBust, expectJson, accept);
+                if (idx != activeOriginIdx) {
+                    if (offset > 0) {
+                        Log.i(TAG, "CATALOG_ORIGIN_FAILOVER -> origin[" + idx + "] " + origin.baseUrl);
+                    }
+                    activeOriginIdx = idx;
+                    WatchHistoryStore.setLastHealthyOriginIdx(idx);
+                }
+                writeDiskCache(path, body);
+                return body;
+            } catch (Exception e) {
+                lastError = e;
+                Log.w(TAG, "CATALOG_ERR origin[" + idx + "]=" + origin.baseUrl
+                        + " path=" + path + " err=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+            }
+        }
+
+        // All live origins failed — serve last known good disk cache if available
+        String cached = readDiskCache(path);
+        if (cached != null && !cached.isEmpty()) {
+            servedFromCache.set(true);
+            Log.i(TAG, "CATALOG_CACHE_FALLBACK path=" + path);
+            return cached;
+        }
+        throw lastError != null ? lastError : new Exception("All catalog origins failed");
+    }
+
+    private static String joinUrl(String baseUrl, String path) {
+        String b = baseUrl == null ? "" : baseUrl.trim();
+        while (b.endsWith("/")) b = b.substring(0, b.length() - 1);
+        String p = path == null ? "" : path.trim();
+        if (!p.startsWith("/")) p = "/" + p;
+        return b + p;
+    }
+
+    private static String fetchWithRetry(String fullUrl, String referer, boolean cacheBust,
+                                         boolean expectJson, String accept) throws Exception {
         Exception lastError = null;
         for (int attempt = 0; attempt < 2; attempt++) {
             try {
-                return fetchTextOnce(path, cacheBust, accept);
-            } catch (RateLimitException e) {
+                String body = fetchTextOnce(fullUrl, referer, cacheBust, accept);
+                if (expectJson) {
+                    String t = body == null ? "" : body.trim();
+                    if (!(t.startsWith("{") || t.startsWith("["))) {
+                        throw new Exception("Non-JSON response (possible challenge/error page)");
+                    }
+                }
+                return body;
+            } catch (RetryableHttpException e) {
                 lastError = e;
-                try {
-                    Thread.sleep(1100L);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw e;
+                if (attempt == 0) {
+                    try {
+                        Thread.sleep(e.retryDelayMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw e;
+                    }
                 }
             }
         }
         throw lastError != null ? lastError : new Exception("Request failed");
     }
 
-    private static final class RateLimitException extends Exception {
+    private static final class RetryableHttpException extends Exception {
         private static final long serialVersionUID = 1L;
-        RateLimitException(String msg) { super(msg); }
+        final long retryDelayMs;
+
+        RetryableHttpException(String msg, long retryDelayMs) {
+            super(msg);
+            this.retryDelayMs = retryDelayMs;
+        }
     }
 
-    private static String fetchTextOnce(String path, boolean cacheBust, String accept) throws Exception {
-        String requestPath = path;
+    private static String fetchTextOnce(String fullUrl, String referer, boolean cacheBust, String accept)
+            throws Exception {
+        String requestUrl = fullUrl;
         if (cacheBust) {
-            int query = path.indexOf('?');
+            int query = fullUrl.indexOf('?');
             String separator = query < 0 ? "?" : "&";
-            requestPath += separator + "__tv_refresh=" + System.nanoTime();
+            requestUrl += separator + "__tv_refresh=" + System.nanoTime();
         }
-        URL url = new URL(path.startsWith("http") ? requestPath : SiteConfig.BASE_URL + requestPath);
+        URL url = new URL(requestUrl);
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setUseCaches(false);
-        connection.setConnectTimeout(12000);
-        connection.setReadTimeout(15000);
+        connection.setConnectTimeout(7000);
+        connection.setReadTimeout(10000);
         connection.setInstanceFollowRedirects(true);
         connection.setRequestMethod("GET");
         connection.setRequestProperty("User-Agent", SiteConfig.USER_AGENT);
         connection.setRequestProperty("Accept", accept);
         connection.setRequestProperty("Accept-Language", "en-US,en;q=0.8");
         connection.setRequestProperty("Accept-Encoding", "gzip, deflate");
-        connection.setRequestProperty("Referer", SiteConfig.BASE_URL + "/");
-        connection.setRequestProperty("Origin", SiteConfig.BASE_URL);
+        if (referer != null && !referer.isEmpty()) {
+            connection.setRequestProperty("Referer", referer);
+            String originHeader = extractOrigin(referer);
+            if (!originHeader.isEmpty()) {
+                connection.setRequestProperty("Origin", originHeader);
+            }
+        }
         if (cacheBust) {
             connection.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0, must-revalidate");
             connection.setRequestProperty("Pragma", "no-cache");
         }
         try {
             int code = connection.getResponseCode();
-            if (code == 429) throw new RateLimitException("Site returned HTTP 429");
-            if (code < 200 || code >= 300) throw new Exception("Site returned HTTP " + code);
+            if (code == 429) throw new RetryableHttpException("HTTP 429", 1100L);
+            if (code == 502 || code == 503 || code == 504) {
+                throw new RetryableHttpException("HTTP " + code, 500L);
+            }
+            if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
             String encoding = connection.getContentEncoding();
             InputStream rawIn = connection.getInputStream();
             InputStream in = ("gzip".equalsIgnoreCase(encoding))
@@ -355,10 +469,56 @@ final class CatalogScraper {
                 byte[] buffer = new byte[8192];
                 int count;
                 while ((count = stream.read(buffer)) != -1) out.write(buffer, 0, count);
-                return new String(out.toByteArray(), Charset.forName("UTF-8"));
+                return new String(out.toByteArray(), UTF8);
             }
         } finally {
             connection.disconnect();
+        }
+    }
+
+    private static String extractOrigin(String rawUrl) {
+        try {
+            URL u = new URL(rawUrl);
+            int port = u.getPort();
+            return u.getProtocol() + ":" + "//" + u.getHost() + (port > 0 ? (":" + port) : "");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static File cacheFileFor(String path) {
+        try {
+            File dir = new File(App.context().getCacheDir(), "tv_catalog_cache");
+            if (!dir.exists()) dir.mkdirs();
+            String safe = Integer.toHexString((path == null ? "" : path).hashCode())
+                    + "_" + Math.abs((path == null ? 0 : path.length()));
+            return new File(dir, safe + ".cache");
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void writeDiskCache(String path, String body) {
+        if (body == null || body.isEmpty()) return;
+        File f = cacheFileFor(path);
+        if (f == null) return;
+        try (FileOutputStream fos = new FileOutputStream(f)) {
+            fos.write(body.getBytes(UTF8));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String readDiskCache(String path) {
+        File f = cacheFileFor(path);
+        if (f == null || !f.exists() || f.length() <= 0) return null;
+        try (FileInputStream fis = new FileInputStream(f);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int count;
+            while ((count = fis.read(buf)) != -1) out.write(buf, 0, count);
+            return new String(out.toByteArray(), UTF8);
+        } catch (Exception e) {
+            return null;
         }
     }
 
