@@ -407,7 +407,13 @@ public final class DetailActivity extends Activity {
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
-                    if (!isFinishing()) tvSection.setVisibility(View.GONE);
+                    if (isFinishing()) return;
+                    tvStatus.setText("SEASONS & EPISODES  ·  Could not load list");
+                    seasonRow.removeAllViews();
+                    episodeRow.removeAllViews();
+                    TextView retry = actionButton("↻  RETRY EPISODES", false, this::loadSeasons);
+                    retry.setTextSize(13);
+                    seasonRow.addView(retry, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
                 });
             }
         });
@@ -561,26 +567,11 @@ public final class DetailActivity extends Activity {
         }
         if (!allowed) return;
         workers.execute(() -> {
-            HttpURLConnection conn = null;
-            try {
-                conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setConnectTimeout(9000);
-                conn.setReadTimeout(12000);
-                conn.setInstanceFollowRedirects(true);
-                conn.setRequestProperty("User-Agent", SiteConfig.USER_AGENT);
-                try (InputStream in = conn.getInputStream()) {
-                    BitmapFactory.Options opts = new BitmapFactory.Options();
-                    opts.inSampleSize = sampleSize;
-                    Bitmap bmp = BitmapFactory.decodeStream(in, null, opts);
-                    if (bmp != null) {
-                        runOnUiThread(() -> {
-                            if (!isFinishing()) target.setImageBitmap(bmp);
-                        });
-                    }
-                }
-            } catch (Exception ignored) {
-            } finally {
-                if (conn != null) conn.disconnect();
+            Bitmap bmp = CatalogActivity.downloadBitmapWithFallback(url, sampleSize);
+            if (bmp != null) {
+                runOnUiThread(() -> {
+                    if (!isFinishing()) target.setImageBitmap(bmp);
+                });
             }
         });
     }

@@ -21,7 +21,12 @@ final class WatchHistoryStore {
     private static final String PREFS_NAME = "tv_harness_history";
     private static final String KEY_ENTRIES = "entries";
     private static final String KEY_PREF_SUB_LANG = "pref_sub_lang";
+    private static final String KEY_SERVER_HEALTH = "server_health";
+    private static final String KEY_LAST_HEALTHY_SERVER = "last_healthy_server";
+    private static final String KEY_LAST_HEALTHY_ORIGIN = "last_healthy_origin";
     private static final int MAX_ENTRIES = 60;
+    private static final long SERVER_COOLDOWN_MS = 15L * 60L * 1000L;
+    private static final int SERVER_FAIL_THRESHOLD = 2;
     private static final double MIN_RESUME_SEC = 10.0;
     private static final double MIN_DURATION_SEC = 60.0;
     private static final double COMPLETE_RATIO = 0.92;
@@ -257,6 +262,102 @@ final class WatchHistoryStore {
     static synchronized void setPreferredSubLang(String lang) {
         String clean = lang == null ? "" : lang.trim();
         prefs().edit().putString(KEY_PREF_SUB_LANG, clean).apply();
+    }
+
+    // ------------------------------------------------------------------
+    // Adaptive catalog-origin & embed-server health memory
+    // ------------------------------------------------------------------
+
+    static synchronized int getLastHealthyOriginIdx() {
+        return Math.max(0, prefs().getInt(KEY_LAST_HEALTHY_ORIGIN, 0));
+    }
+
+    static synchronized void setLastHealthyOriginIdx(int idx) {
+        if (idx >= 0) {
+            prefs().edit().putInt(KEY_LAST_HEALTHY_ORIGIN, idx).apply();
+        }
+    }
+
+    static synchronized void recordServerSuccess(int serverIdx) {
+        if (serverIdx < 0) return;
+        JSONObject health = loadServerHealthLocked();
+        try {
+            JSONObject s = new JSONObject();
+            s.put("fails", 0);
+            s.put("lastFail", 0L);
+            s.put("lastOk", System.currentTimeMillis());
+            health.put(String.valueOf(serverIdx), s);
+        } catch (Exception ignored) {
+        }
+        prefs().edit()
+                .putString(KEY_SERVER_HEALTH, health.toString())
+                .putInt(KEY_LAST_HEALTHY_SERVER, serverIdx)
+                .apply();
+    }
+
+    static synchronized void recordServerFailure(int serverIdx) {
+        if (serverIdx < 0) return;
+        JSONObject health = loadServerHealthLocked();
+        try {
+            String key = String.valueOf(serverIdx);
+            JSONObject s = health.optJSONObject(key);
+            if (s == null) s = new JSONObject();
+            int fails = s.optInt("fails", 0) + 1;
+            s.put("fails", fails);
+            s.put("lastFail", System.currentTimeMillis());
+            health.put(key, s);
+        } catch (Exception ignored) {
+        }
+        prefs().edit().putString(KEY_SERVER_HEALTH, health.toString()).apply();
+    }
+
+    static synchronized void clearServerCooldowns() {
+        prefs().edit().remove(KEY_SERVER_HEALTH).apply();
+    }
+
+    /**
+     * Picks the healthiest starting embed server index: prefers preferredIdx if
+     * healthy, else last proven-working server if healthy, else first non-cooling
+     * server, falling back to 0 when all are in cooldown.
+     */
+    static synchronized int chooseBestServerIndex(int serverCount, int preferredIdx) {
+        if (serverCount <= 1) return 0;
+        JSONObject health = loadServerHealthLocked();
+        long now = System.currentTimeMillis();
+
+        if (preferredIdx >= 0 && preferredIdx < serverCount
+                && !isInCooldown(health, preferredIdx, now)) {
+            return preferredIdx;
+        }
+        int lastHealthy = prefs().getInt(KEY_LAST_HEALTHY_SERVER, -1);
+        if (lastHealthy >= 0 && lastHealthy < serverCount
+                && !isInCooldown(health, lastHealthy, now)) {
+            return lastHealthy;
+        }
+        for (int i = 0; i < serverCount; i++) {
+            if (!isInCooldown(health, i, now)) return i;
+        }
+        // All servers cooled down — reset cooldowns and start fresh at 0
+        clearServerCooldowns();
+        return 0;
+    }
+
+    private static boolean isInCooldown(JSONObject health, int serverIdx, long now) {
+        JSONObject s = health.optJSONObject(String.valueOf(serverIdx));
+        if (s == null) return false;
+        int fails = s.optInt("fails", 0);
+        long lastFail = s.optLong("lastFail", 0L);
+        return fails >= SERVER_FAIL_THRESHOLD && (now - lastFail) < SERVER_COOLDOWN_MS;
+    }
+
+    private static JSONObject loadServerHealthLocked() {
+        String raw = prefs().getString(KEY_SERVER_HEALTH, "");
+        if (raw == null || raw.isEmpty()) return new JSONObject();
+        try {
+            return new JSONObject(raw);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
     }
 
     private static SharedPreferences prefs() {

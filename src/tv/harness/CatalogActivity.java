@@ -32,6 +32,7 @@ import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -238,6 +239,7 @@ public final class CatalogActivity extends Activity {
         mode = "home";
         activeCategory = null;
         images.evictAll();
+        CatalogScraper.resetCacheNotice();
         showLoading("Loading listings…");
 
         final ConcurrentHashMap<String, List<CatalogItem>> tabResults = new ConcurrentHashMap<>();
@@ -294,6 +296,10 @@ public final class CatalogActivity extends Activity {
                         }
                         if (everythingEmpty && problem != null) {
                             status.setText("Could not load the catalog. Check the connection and tap REFRESH.");
+                        } else if (CatalogScraper.wasServedFromCache()) {
+                            int total = 0;
+                            for (List<CatalogItem> list : tabItems.values()) total += list.size();
+                            status.setText("Showing cached listings (" + total + " titles)  ·  Tap REFRESH to reconnect");
                         } else if (problem != null) {
                             status.setText("Some lists could not refresh. Tap REFRESH to try again.");
                         } else {
@@ -710,43 +716,63 @@ public final class CatalogActivity extends Activity {
         }
         if (!startDownload) return;
         imageWorkers.execute(() -> {
-            HttpURLConnection connection = null;
-            Bitmap decoded = null;
-            try {
-                connection = (HttpURLConnection) new URL(url).openConnection();
-                connection.setUseCaches(false);
-                connection.setConnectTimeout(9000);
-                connection.setReadTimeout(12000);
-                connection.setInstanceFollowRedirects(true);
-                connection.setRequestProperty("User-Agent", SiteConfig.USER_AGENT);
-                try (InputStream in = connection.getInputStream()) {
-                    BitmapFactory.Options options = new BitmapFactory.Options();
-                    options.inSampleSize = 1;
-                    decoded = BitmapFactory.decodeStream(in, null, options);
-                }
-            } catch (Exception ignored) {
-            } finally {
-                if (connection != null) connection.disconnect();
-                List<WeakReference<ImageView>> waiters;
-                synchronized (pendingImageTargets) {
-                    if (decoded != null) images.put(url, decoded);
-                    waiters = pendingImageTargets.remove(url);
-                }
-                if (decoded != null && waiters != null) {
-                    final Bitmap bmp = decoded;
-                    final List<WeakReference<ImageView>> targets = waiters;
-                    runOnUiThread(() -> {
-                        if (isFinishing()) return;
-                        for (WeakReference<ImageView> ref : targets) {
-                            ImageView iv = ref.get();
-                            if (iv != null && url.equals(iv.getTag())) {
-                                iv.setImageBitmap(bmp);
-                            }
+            Bitmap decoded = downloadBitmapWithFallback(url, 1);
+            List<WeakReference<ImageView>> waiters;
+            synchronized (pendingImageTargets) {
+                if (decoded != null) images.put(url, decoded);
+                waiters = pendingImageTargets.remove(url);
+            }
+            if (decoded != null && waiters != null) {
+                final Bitmap bmp = decoded;
+                final List<WeakReference<ImageView>> targets = waiters;
+                runOnUiThread(() -> {
+                    if (isFinishing()) return;
+                    for (WeakReference<ImageView> ref : targets) {
+                        ImageView iv = ref.get();
+                        if (iv != null && url.equals(iv.getTag())) {
+                            iv.setImageBitmap(bmp);
                         }
-                    });
-                }
+                    }
+                });
             }
         });
+    }
+
+    static Bitmap downloadBitmapWithFallback(String url, int sampleSize) {
+        Bitmap bmp = downloadBitmapOnce(url, sampleSize);
+        if (bmp != null) return bmp;
+        String tmpl = SiteConfig.POSTER_FALLBACK_TEMPLATE;
+        if (tmpl != null && !tmpl.isEmpty() && !url.startsWith(tmpl.substring(0, Math.min(tmpl.length(), 16)))) {
+            try {
+                String fallbackUrl = tmpl.replace("{encoded_url}", URLEncoder.encode(url, "UTF-8"));
+                return downloadBitmapOnce(fallbackUrl, sampleSize);
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Bitmap downloadBitmapOnce(String url, int sampleSize) {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(url).openConnection();
+            connection.setUseCaches(false);
+            connection.setConnectTimeout(6000);
+            connection.setReadTimeout(9000);
+            connection.setInstanceFollowRedirects(true);
+            connection.setRequestProperty("User-Agent", SiteConfig.USER_AGENT);
+            int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            try (InputStream in = connection.getInputStream()) {
+                BitmapFactory.Options options = new BitmapFactory.Options();
+                options.inSampleSize = sampleSize;
+                return BitmapFactory.decodeStream(in, null, options);
+            }
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
     }
 
     private void addGenreStrip() {
