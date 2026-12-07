@@ -1,6 +1,7 @@
 package tv.harness;
 
 import android.text.Html;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -72,6 +73,7 @@ final class SubtitleEngine {
         }
     }
 
+    private static final String TAG = "TvHarness";
     private static final int MAX_VARIANTS_PER_LANG = 3;
     private static final Pattern TIME_LINE = Pattern.compile(
             "(\\d{1,2}:\\d{2}(?::\\d{2})?[.,]\\d{2,3})\\s*-->\\s*(\\d{1,2}:\\d{2}(?::\\d{2})?[.,]\\d{2,3})");
@@ -133,8 +135,13 @@ final class SubtitleEngine {
             return Collections.emptyList();
         }
 
+        boolean wantsSpecificLang = preferredLang != null
+                && !preferredLang.trim().isEmpty()
+                && !"off".equalsIgnoreCase(preferredLang.trim());
+
         List<Track> raw = new ArrayList<>();
-        for (String tmpl : templates) {
+        for (int p = 0; p < templates.length; p++) {
+            String tmpl = templates[p];
             if (tmpl == null || tmpl.isEmpty()) continue;
             String url = tmpl
                     .replace("{id}", mediaId)
@@ -146,10 +153,14 @@ final class SubtitleEngine {
                 List<Track> parsed = parseTrackJson(body, url);
                 if (!parsed.isEmpty()) {
                     raw.addAll(parsed);
-                    // If primary curated endpoint already returned a healthy list (>= 8 tracks), stop here.
-                    if (raw.size() >= 8) break;
+                    boolean hasEnough = raw.size() >= 8;
+                    boolean hasPreferred = !wantsSpecificLang || findBestMatch(raw, preferredLang) != null;
+                    // Stop early only when we have both a healthy track pool AND the user's preferred language.
+                    if (hasEnough && hasPreferred) break;
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                Log.w(TAG, "SUBTITLE_API_ERR provider[" + p + "] url=" + url
+                        + " err=" + e.getClass().getSimpleName() + ": " + e.getMessage());
             }
         }
         return normalizeAndSort(raw, preferredLang);
@@ -355,7 +366,11 @@ final class SubtitleEngine {
         int cut = displayName.length();
         if (paren > 0 && paren < cut) cut = paren;
         if (bracket > 0 && bracket < cut) cut = bracket;
-        return displayName.substring(0, cut).trim();
+        String base = displayName.substring(0, cut).trim();
+        // Strip trailing variant digits (e.g. "Croatian2" -> "Croatian")
+        int end = base.length();
+        while (end > 1 && Character.isDigit(base.charAt(end - 1))) end--;
+        return base.substring(0, end).trim();
     }
 
     private static List<Cue> parseVttOrSrt(String raw) {
@@ -481,8 +496,8 @@ final class SubtitleEngine {
 
     private static String httpGet(String rawUrl) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(rawUrl).openConnection();
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(12000);
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(6000);
         conn.setInstanceFollowRedirects(true);
         conn.setRequestMethod("GET");
         conn.setRequestProperty("User-Agent", SiteConfig.USER_AGENT);

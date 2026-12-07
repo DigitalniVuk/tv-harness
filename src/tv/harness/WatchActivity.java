@@ -24,6 +24,7 @@ import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -104,6 +105,9 @@ public final class WatchActivity extends Activity {
     private ProgressBar progress;
     private LinearLayout loadingOverlay;
     private TextView loadingText;
+    private LinearLayout recoveryOverlay;
+    private TextView recoveryMessage;
+    private TextView recoveryRetryButton;
     private WebView web;
     private FrameLayout playerArea;
     private View fullscreenView;
@@ -147,6 +151,8 @@ public final class WatchActivity extends Activity {
     private boolean directEmbedMode = false;
     private int initialServerIndex = 0;
     private int currentServerIndex = 0;
+    private int serversTriedThisSession = 0;
+    private int fastFailoverScheduledGen = -1;
     private int loadGeneration = 0;
     private boolean pageCommitted = false;
     private String expectedEmbedHost = "";
@@ -253,8 +259,8 @@ public final class WatchActivity extends Activity {
                 }
             }
         }
-        if (prefServer >= 0 && prefServer < templates.length) {
-            initialServerIndex = prefServer;
+        if (templates.length > 0) {
+            initialServerIndex = WatchHistoryStore.chooseBestServerIndex(templates.length, prefServer);
         }
     }
 
@@ -317,6 +323,7 @@ public final class WatchActivity extends Activity {
         updateHeaderTitle();
         if (timeLabel != null) timeLabel.setText("00:00 / --:--");
         if (seekProgress != null) seekProgress.setProgress(0);
+        hideRecoveryOverlay();
         showLoadingOverlay("Loading " + label + "…");
 
         Map<String, String> headers = new HashMap<>();
@@ -329,19 +336,41 @@ public final class WatchActivity extends Activity {
         startWatchdog();
     }
 
+    private void scheduleFastFailover(final int gen, final String reason) {
+        if (!directEmbedMode || playbackStarted || isFinishing()) return;
+        if (fastFailoverScheduledGen == gen) return;
+        fastFailoverScheduledGen = gen;
+        Log.w(TAG, "FAST_FAILOVER_SCHEDULED server=" + serverLabel(currentServerIndex)
+                + " gen=" + gen + " reason=" + reason);
+        handler.postDelayed(() -> {
+            if (isFinishing() || gen != loadGeneration || playbackStarted) return;
+            switchToNextServer(true, reason);
+        }, 1200L);
+    }
+
     private void switchToNextServer(boolean automatic) {
+        switchToNextServer(automatic, automatic ? "stalled" : "manual");
+    }
+
+    private void switchToNextServer(boolean automatic, String reason) {
         String[] templates = currentEmbedTemplates();
-        if (templates.length <= 1) return;
-        int next = (currentServerIndex + 1) % templates.length;
-        if (automatic && next == 0) {
-            // Exhausted all servers automatically — stop cycling and inform user
-            Log.w(TAG, "FAILOVER_EXHAUSTED all " + templates.length + " servers stalled");
-            showLoadingOverlay("Stream unavailable on all servers — press RELOAD or BACK");
-            Toast.makeText(this, "No working server found. Press RELOAD or BACK.", Toast.LENGTH_LONG).show();
-            return;
+        if (templates.length == 0) return;
+        if (automatic) {
+            WatchHistoryStore.recordServerFailure(currentServerIndex);
+            serversTriedThisSession++;
+            if (serversTriedThisSession >= templates.length) {
+                Log.w(TAG, "FAILOVER_EXHAUSTED all " + templates.length + " servers failed (last=" + reason + ")");
+                hideLoadingOverlay();
+                showRecoveryOverlay("All " + templates.length + " servers failed or timed out for this title.");
+                return;
+            }
+        } else {
+            serversTriedThisSession = 0;
+            hideRecoveryOverlay();
         }
+        int next = (currentServerIndex + 1) % templates.length;
         String msg = automatic
-                ? (serverLabel(currentServerIndex) + " stalled — trying " + serverLabel(next) + "…")
+                ? (serverLabel(currentServerIndex) + " failed (" + reason + ") — trying " + serverLabel(next) + "…")
                 : ("Switching to " + serverLabel(next) + "…");
         if (!automatic && lastKnownPosSec >= 10.0 && lastKnownDurSec > 60.0) {
             pendingResumeSec = lastKnownPosSec;
@@ -442,6 +471,57 @@ public final class WatchActivity extends Activity {
         loadingOverlay.setVisibility(View.GONE);
 
         rootOverlay.addView(loadingOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
+        // Actionable TV recovery panel shown if all embed servers fail
+        recoveryOverlay = new LinearLayout(this);
+        recoveryOverlay.setOrientation(LinearLayout.VERTICAL);
+        recoveryOverlay.setGravity(Gravity.CENTER_HORIZONTAL);
+        recoveryOverlay.setPadding(dp(28), dp(22), dp(28), dp(22));
+        recoveryOverlay.setBackground(sheetBackgroundDrawable());
+        recoveryOverlay.setVisibility(View.GONE);
+
+        TextView recTitle = new TextView(this);
+        recTitle.setText("Could not start stream");
+        recTitle.setTextColor(Color.WHITE);
+        recTitle.setTextSize(20);
+        recTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        recoveryOverlay.addView(recTitle);
+
+        recoveryMessage = new TextView(this);
+        recoveryMessage.setText("All servers failed or timed out for this title.");
+        recoveryMessage.setTextColor(Color.rgb(190, 198, 214));
+        recoveryMessage.setTextSize(14);
+        recoveryMessage.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams msgLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        msgLp.topMargin = dp(8);
+        msgLp.bottomMargin = dp(18);
+        recoveryOverlay.addView(recoveryMessage, msgLp);
+
+        LinearLayout recBtns = new LinearLayout(this);
+        recBtns.setOrientation(LinearLayout.HORIZONTAL);
+        recBtns.setGravity(Gravity.CENTER);
+        recoveryRetryButton = action("↻  RETRY ALL", "Retry all servers", () -> {
+            WatchHistoryStore.clearServerCooldowns();
+            serversTriedThisSession = 0;
+            hideRecoveryOverlay();
+            loadDirectEmbedServer(0);
+        });
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(dp(146), dp(46));
+        rLp.rightMargin = dp(10);
+        recBtns.addView(recoveryRetryButton, rLp);
+
+        TextView recNext = action("⇄  NEXT SERVER", "Switch server", () -> switchToNextServer(false));
+        LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(dp(156), dp(46));
+        nLp.rightMargin = dp(10);
+        recBtns.addView(recNext, nLp);
+
+        TextView recBack = action("←  BACK", "Return", this::finish);
+        recBtns.addView(recBack, new LinearLayout.LayoutParams(dp(116), dp(46)));
+
+        recoveryOverlay.addView(recBtns);
+        rootOverlay.addView(recoveryOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
         // Top toolbar
@@ -640,7 +720,9 @@ public final class WatchActivity extends Activity {
     }
 
     private void reloadCurrent() {
+        hideRecoveryOverlay();
         if (directEmbedMode) {
+            serversTriedThisSession = 0;
             loadDirectEmbedServer(currentServerIndex);
         } else {
             playbackStarted = false;
@@ -656,6 +738,26 @@ public final class WatchActivity extends Activity {
 
     private void hideLoadingOverlay() {
         if (loadingOverlay != null) loadingOverlay.setVisibility(View.GONE);
+    }
+
+    private void showRecoveryOverlay(String message) {
+        if (recoveryMessage != null && message != null) recoveryMessage.setText(message);
+        if (recoveryOverlay != null) {
+            recoveryOverlay.setVisibility(View.VISIBLE);
+            showOsd();
+            handler.removeCallbacks(hideControlsRunnable);
+            if (recoveryRetryButton != null) {
+                recoveryRetryButton.post(() -> recoveryRetryButton.requestFocus());
+            }
+        }
+    }
+
+    private void hideRecoveryOverlay() {
+        if (recoveryOverlay != null) recoveryOverlay.setVisibility(View.GONE);
+    }
+
+    private boolean isRecoveryVisible() {
+        return recoveryOverlay != null && recoveryOverlay.getVisibility() == View.VISIBLE;
     }
 
     private GradientDrawable topScrimDrawable() {
@@ -712,7 +814,7 @@ public final class WatchActivity extends Activity {
         button.setOnClickListener(v -> {
             scheduleHideOsd();
             run.run();
-            if (!isFinishing() && !episodeSheetVisible && !subtitleSheetVisible) {
+            if (!isFinishing() && !episodeSheetVisible && !subtitleSheetVisible && !isRecoveryVisible()) {
                 v.post(v::requestFocus);
             }
         });
@@ -740,7 +842,7 @@ public final class WatchActivity extends Activity {
 
     private void scheduleHideOsd() {
         handler.removeCallbacks(hideControlsRunnable);
-        if (episodeSheetVisible || subtitleSheetVisible) return;
+        if (episodeSheetVisible || subtitleSheetVisible || isRecoveryVisible()) return;
         handler.postDelayed(hideControlsRunnable, AUTO_HIDE_DELAY_MS);
     }
 
@@ -757,7 +859,8 @@ public final class WatchActivity extends Activity {
         toolbar.setVisibility(View.VISIBLE);
         bottomContainer.setVisibility(View.VISIBLE);
         updateSubtitleMargin(true);
-        if (!controls.hasFocus() && !toolbar.hasFocus() && !episodeSheetVisible && !subtitleSheetVisible
+        if (!controls.hasFocus() && !toolbar.hasFocus() && !episodeSheetVisible
+                && !subtitleSheetVisible && !isRecoveryVisible()
                 && controls.getChildCount() > 0) {
             controls.getChildAt(0).requestFocus();
         }
@@ -765,7 +868,7 @@ public final class WatchActivity extends Activity {
     }
 
     private void hideOsd() {
-        if (episodeSheetVisible || subtitleSheetVisible) return;
+        if (episodeSheetVisible || subtitleSheetVisible || isRecoveryVisible()) return;
         osdVisible = false;
         toolbar.setVisibility(View.GONE);
         bottomContainer.setVisibility(View.GONE);
@@ -854,6 +957,7 @@ public final class WatchActivity extends Activity {
         currentEpisode = target;
         currentEpisodeNum = String.valueOf(currentEpisode);
         episodeTitle = "";
+        serversTriedThisSession = 0;
         pendingResumeSec = 0.0;
         resumeAttempts = 0;
         lastKnownPosSec = 0.0;
@@ -994,6 +1098,7 @@ public final class WatchActivity extends Activity {
             } catch (NumberFormatException ignored) {
             }
             episodeTitle = "";
+            serversTriedThisSession = 0;
             pendingResumeSec = 0.0;
             resumeAttempts = 0;
             lastKnownPosSec = 0.0;
@@ -1434,7 +1539,9 @@ public final class WatchActivity extends Activity {
                     pageCommitted = true;
                 } else if (url != null && !"about:blank".equals(url)) {
                     String host = Uri.parse(url).getHost();
-                    if (host != null && (expectedEmbedHost.isEmpty() || host.equalsIgnoreCase(expectedEmbedHost))) {
+                    if (host != null && (expectedEmbedHost.isEmpty()
+                            || host.equalsIgnoreCase(expectedEmbedHost)
+                            || AdBlocker.isFirstPartyHost(url))) {
                         pageCommitted = true;
                     }
                 }
@@ -1457,9 +1564,43 @@ public final class WatchActivity extends Activity {
             }
 
             @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request != null && request.isForMainFrame()) {
+                    int code = error != null ? error.getErrorCode() : -1;
+                    CharSequence desc = error != null ? error.getDescription() : "unknown";
+                    Log.w(TAG, "EMBED_NET_ERR server=" + serverLabel(currentServerIndex)
+                            + " code=" + code + " desc=" + desc);
+                    if (directEmbedMode && !playbackStarted) {
+                        scheduleFastFailover(loadGeneration, "network error " + code);
+                    }
+                }
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse errorResponse) {
+                if (request != null && request.isForMainFrame() && errorResponse != null) {
+                    int status = errorResponse.getStatusCode();
+                    if (status >= 400) {
+                        Log.w(TAG, "EMBED_HTTP_ERR server=" + serverLabel(currentServerIndex)
+                                + " status=" + status + " url=" + request.getUrl());
+                        if (directEmbedMode && !playbackStarted) {
+                            scheduleFastFailover(loadGeneration, "HTTP " + status);
+                        }
+                    }
+                }
+            }
+
+            @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                 handler.cancel();
-                Toast.makeText(WatchActivity.this, "Secure connection failed", Toast.LENGTH_SHORT).show();
+                Log.w(TAG, "EMBED_SSL_ERR server=" + serverLabel(currentServerIndex)
+                        + " err=" + (error != null ? error.getPrimaryError() : -1));
+                if (directEmbedMode && !playbackStarted) {
+                    scheduleFastFailover(loadGeneration, "SSL error");
+                } else {
+                    Toast.makeText(WatchActivity.this, "Secure connection failed", Toast.LENGTH_SHORT).show();
+                }
             }
         });
 
@@ -1607,7 +1748,10 @@ public final class WatchActivity extends Activity {
                 }
             }
 
-            if (directEmbedMode && !expectedEmbedHost.isEmpty() && !host.equalsIgnoreCase(expectedEmbedHost)) {
+            boolean hostMatches = expectedEmbedHost.isEmpty()
+                    || host.equalsIgnoreCase(expectedEmbedHost)
+                    || (!host.isEmpty() && AdBlocker.isFirstPartyHost("https:" + "//" + host + "/"));
+            if (directEmbedMode && !hostMatches) {
                 handler.postDelayed(watchdogRunnable, WATCHDOG_INTERVAL_MS);
                 return;
             }
@@ -1633,7 +1777,12 @@ public final class WatchActivity extends Activity {
             if (found && ct > 0.25) {
                 if (!playbackStarted) {
                     playbackStarted = true;
+                    serversTriedThisSession = 0;
                     hideLoadingOverlay();
+                    hideRecoveryOverlay();
+                    if (directEmbedMode) {
+                        WatchHistoryStore.recordServerSuccess(currentServerIndex);
+                    }
                     Log.i(TAG, "PLAYBACK_STARTED server=" + serverLabel(currentServerIndex)
                             + " gen=" + gen
                             + " ct=" + String.format(Locale.US, "%.1f", ct)
@@ -1996,6 +2145,11 @@ public final class WatchActivity extends Activity {
                 return true;
             }
             scheduleHideOsd();
+        }
+
+        // If recovery overlay is open, let D-pad navigate recovery actions directly
+        if (isRecoveryVisible()) {
+            return super.dispatchKeyEvent(event);
         }
 
         // If subtitle or episode sheet is open, manage vertical navigation cleanly

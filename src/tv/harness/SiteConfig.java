@@ -45,12 +45,28 @@ public final class SiteConfig {
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
 
     // ------------------------------------------------------------------
-    // Catalogue mode & tabs (the "endpoints" the app must fill)
+    // Catalogue origins (optional multi-origin failover) & mode
+    //
+    // CATALOG_ORIGINS: ordered {baseUrl, referer} endpoints tried with
+    // automatic failover and healthy-origin persistence. When empty,
+    // CatalogScraper uses BASE_URL with Referer BASE_URL + "/".
     //
     // CATALOG_MODE:
     //   "html"     -> scrapes balanced <div> blocks via ITEM_* rules below
     //   "json_api" -> parses JSON API responses via JSON_* field mappings
     // ------------------------------------------------------------------
+
+    public static final class CatalogOrigin {
+        final String baseUrl;
+        final String referer;
+
+        public CatalogOrigin(String baseUrl, String referer) {
+            this.baseUrl = baseUrl;
+            this.referer = referer;
+        }
+    }
+
+    public static final CatalogOrigin[] CATALOG_ORIGINS = {};
 
     public static final String CATALOG_MODE = "html";
 
@@ -110,6 +126,8 @@ public final class SiteConfig {
     public static final String JSON_MEDIA_TYPE_KEY = "media_type";
     public static final String JSON_IMAGE_PREFIX = "";
     public static final String JSON_BACKDROP_PREFIX = "";
+    /** Optional fallback image proxy template containing {encoded_url} if primary poster host fails. */
+    public static final String POSTER_FALLBACK_TEMPLATE = "";
     public static final String JSON_MOVIE_URL_TEMPLATE = "";
     public static final String JSON_TV_URL_TEMPLATE = "";
     public static final String JSON_GENRE_LIST_PATH = "";
